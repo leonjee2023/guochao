@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>国潮涂鸦 | 修复版</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #111; font-family: sans-serif; }
+        
+        /* 视频背景 */
+        #cam-video {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            object-fit: cover; z-index: -1; transform: scaleX(-1);
+        }
+
+        /* 调试面板 (屏幕显示错误) */
+        #debug-console {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100px;
+            background: rgba(0,0,0,0.5); color: #0f0; font-size: 10px;
+            pointer-events: none; z-index: 1000; overflow-y: scroll;
+            padding: 5px; box-sizing: border-box; display: none; /* 默认隐藏，出错显示 */
+        }
+
+        /* 启动按钮 - 强制置顶 */
+        #start-container {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            display: flex; justify-content: center; align-items: center;
+            z-index: 999; background: rgba(0,0,0,0.8);
+        }
+        #start-btn {
+            padding: 20px 40px; background: #FF0055; color: white;
+            border: 2px solid #fff; font-size: 18px; border-radius: 50px;
+            box-shadow: 0 0 30px #FF0055; font-weight: bold;
+            cursor: pointer;
+        }
+
+        /* UI Layer */
+        #ui-layer {
+            position: absolute; bottom: 30px; width: 100%;
+            display: flex; justify-content: center; gap: 15px;
+            z-index: 100; pointer-events: none;
+        }
+        .btn {
+            width: 60px; height: 60px; border-radius: 50%;
+            background: rgba(0,0,0,0.6); border: 2px solid rgba(255,255,255,0.5);
+            color: #fff; display: flex; flex-direction: column;
+            justify-content: center; align-items: center;
+            font-size: 10px; pointer-events: auto; /* 关键：允许点击 */
+            backdrop-filter: blur(5px);
+        }
+        .active { border-color: #00F2FF; color: #00F2FF; box-shadow: 0 0 15px #00F2FF; }
+
+        #crosshair {
+            position: absolute; top: 50%; left: 50%;
+            width: 20px; height: 20px;
+            border: 2px solid rgba(255, 255, 255, 0.8); border-radius: 50%;
+            transform: translate(-50%, -50%);
+            pointer-events: none; z-index: 50;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="debug-console">系统日志:<br></div>
+
+    <video id="cam-video" autoplay playsinline muted></video>
+    <div id="crosshair"></div>
+
+    <div id="start-container">
+        <button id="start-btn">启动 AR 模式</button>
+    </div>
+
+    <div id="ui-layer" style="display:none;">
+        <div class="btn active" id="btn-gold">流金<br>GOLD</div>
+        <div class="btn" id="btn-neon">赛博<br>NEON</div>
+        <div class="btn" id="btn-ink">狂草<br>INK</div>
+        <div class="btn" id="btn-clear" style="color:#FF0055; border-color:#FF0055;">清空<br>CLR</div>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { DeviceOrientationControls } from 'three/addons/controls/DeviceOrientationControls.js';
+
+        // --- 日志工具 (把错误显示在屏幕上) ---
+        const debugDiv = document.getElementById('debug-console');
+        function log(msg, isError = false) {
+            console.log(msg);
+            debugDiv.style.display = 'block';
+            debugDiv.innerHTML += `<span style="color:${isError?'red':'#0f0'}">>> ${msg}</span><br>`;
+            debugDiv.scrollTop = debugDiv.scrollHeight;
+        }
+        window.onerror = function(msg, source, lineno) {
+            log(`Error: ${msg} (Line ${lineno})`, true);
+        };
+
+        // --- 核心变量 ---
+        let camera, scene, renderer, controls;
+        let isDrawing = false;
+        let brushType = 'gold';
+        const strokes = [];
+        let graffitiWall;
+
+        // --- 1. 绑定按钮事件 (修复点击无效的关键) ---
+        const startBtn = document.getElementById('start-btn');
+        const startContainer = document.getElementById('start-container');
+        const uiLayer = document.getElementById('ui-layer');
+
+        startBtn.addEventListener('click', async () => {
+            log("按钮被点击，正在初始化...");
+            startBtn.disabled = true;
+            startBtn.innerText = "请求权限中...";
+
+            // 检查 HTTPS
+            if (!window.isSecureContext) {
+                log("严重错误: 当前不是 HTTPS 环境，无法调用摄像头！请使用 localhost 或 https。", true);
+                alert("错误：必须使用 HTTPS 或 localhost 才能打开摄像头。");
+                return;
+            }
+
+            try {
+                await initCamera();
+                await initSensors();
+                
+                // 成功后隐藏启动页，显示 UI
+                startContainer.style.display = 'none';
+                uiLayer.style.display = 'flex';
+                init3D();
+                log("初始化完成，可以涂鸦了！");
+            } catch (err) {
+                log("初始化失败: " + err.message, true);
+                startBtn.disabled = false;
+                startBtn.innerText = "重试";
+            }
+        });
+
+        // --- 2. 摄像头逻辑 ---
+        async function initCamera() {
+            log("正在请求摄像头...");
+            const video = document.getElementById('cam-video');
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { facingMode: 'environment' } 
+                });
+                video.srcObject = stream;
